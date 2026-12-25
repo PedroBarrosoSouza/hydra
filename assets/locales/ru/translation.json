@@ -2429,6 +2429,7 @@
     "imported_from_steam": "Импортировано из библиотеки Steam, связанной с этим профилем.",
     "category_classics": "Классика",
     "all_consoles": "Все консоли",
+    "hide_external_games": "Скрыть игры с других платформ",
     "show_installed_only": "Показывать только установленные",
     "selected_consoles_one": "Выбрана {{count}} консоль",
     "selected_consoles_few": "Выбрано {{count}} консоли",

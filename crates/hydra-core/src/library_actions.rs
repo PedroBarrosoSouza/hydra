@@ -535,7 +535,11 @@ pub fn create_game_in(
     scope: AuthScope,
 ) -> Result<(), ActionError> {
     let shop = game.get("shop").and_then(Value::as_str).unwrap_or_default();
-    if shop == "custom" || game.get("source").and_then(Value::as_str) == Some("epic") {
+    if shop == "custom"
+        || game.get("source").and_then(Value::as_str) == Some("epic")
+        || game.get("steamLocalDiscovery").and_then(Value::as_bool) == Some(true)
+        || game.get("epicLocalDiscovery").and_then(Value::as_bool) == Some(true)
+    {
         return Ok(());
     }
     let object_id = game

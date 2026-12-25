@@ -121,6 +121,7 @@ fn vertical_sources(game: &LibraryGame) -> Vec<String> {
         "customCoverImageUrl",
         "coverImageUrl",
         "libraryImageUrl",
+        "steamFallbackCoverUrl",
         "iconUrl",
     ] {
         let source = resolve_image_source(game.str(key));
@@ -147,6 +148,7 @@ fn horizontal_sources(game: &LibraryGame) -> Vec<String> {
             "libraryHeroImageUrl",
             "coverImageUrl",
             "libraryImageUrl",
+            "steamFallbackCoverUrl",
             "customIconUrl",
             "iconUrl",
         ]

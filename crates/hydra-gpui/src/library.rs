@@ -2481,6 +2481,14 @@ impl LibraryPage {
     }
 
     fn store_filters(&self) {
+        crate::app::storage_set(
+            "library-hide-external",
+            if self.filters.hide_external {
+                "true"
+            } else {
+                "false"
+            },
+        );
         let f = &self.filters;
         crate::app::storage_set("library-category", f.category.as_str());
         match &f.collection {
@@ -2506,7 +2514,7 @@ impl LibraryPage {
     /// filters).
     fn filters_active(&self) -> bool {
         let f = &self.filters;
-        if f.collection.is_some() || f.installed_only {
+        if f.collection.is_some() || f.installed_only || f.hide_external {
             return true;
         }
         // (the library scans only when a library or console is chosen)
@@ -2805,80 +2813,93 @@ impl LibraryPage {
             )
         });
         let platforms_range = platforms_start..entries.len();
-        // the Show installed only switch
-        let installed = f.installed_only;
-        let switch_at = entries.len();
-        entries.push((
-            tr("library.show_installed_only"),
-            menu_keys::MenuAction::InstalledOnly,
-        ));
-        let switch = div()
-            .id("installed-only")
-            .flex_none()
-            .min_h(px(menu_surface::ROW_HEIGHT))
-            .py(px(SWITCH_ROW_PADDING_Y))
-            .px(px(menu_surface::ROW_PADDING))
-            .rounded(px(menu_surface::ROW_RADIUS))
-            .flex()
-            .items_center()
-            .gap(px(menu_surface::ROW_GAP))
-            .when(highlight == Some(switch_at), |d| {
-                d.bg(menu_surface::highlight())
-            })
-            .hover(|s| s.bg(menu_surface::highlight()))
-            .cursor_pointer()
-            .on_hover(cx.listener(move |this, h: &bool, _, cx| this.menu_hover(switch_at, *h, cx)))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.run_menu_action(menu_keys::MenuAction::InstalledOnly, window, cx)
-            }))
-            // in line with the other rows' labels
-            .child(div().size(px(menu_surface::ICON_SIZE)).flex_none())
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .line_height(px(SWITCH_LABEL_LINE_HEIGHT))
-                    .text_size(px(menu_surface::TEXT_SIZE))
-                    .text_color(hex(if highlight == Some(switch_at) {
-                        theme::MUTED
-                    } else {
-                        theme::BODY
-                    }))
-                    .child(tr("library.show_installed_only")),
-            )
-            .child(
-                div()
-                    .id("installed-track")
-                    .flex_none()
-                    .relative()
-                    .w(px(32.))
-                    .h(px(18.))
-                    .rounded(px(9.))
-                    .bg(if installed {
-                        hex(theme::MUTED)
-                    } else {
-                        white(0.15)
-                    })
-                    .transitions(|t| t.bg(millis(150).with_easing(ease)))
-                    .child(
-                        div()
-                            .id("installed-thumb")
-                            .absolute()
-                            .top(px(2.))
-                            .left(px(if installed { 16. } else { 2. }))
-                            .size(px(14.))
-                            .rounded_full()
-                            .bg(if installed {
-                                hex(theme::DARK_BACKGROUND)
-                            } else {
-                                hex(theme::MUTED)
-                            })
-                            .transitions(|t| {
-                                t.left(millis(150).with_easing(ease))
-                                    .bg(millis(150).with_easing(ease))
-                            }),
-                    ),
-            );
+        let switches = [
+            (
+                "installed-only",
+                f.installed_only,
+                tr("library.show_installed_only"),
+                menu_keys::MenuAction::InstalledOnly,
+            ),
+            (
+                "hide-external",
+                f.hide_external,
+                tr("library.hide_external_games"),
+                menu_keys::MenuAction::HideExternal,
+            ),
+        ]
+        .into_iter()
+        .map(|(id, installed, label, action)| {
+            let switch_at = entries.len();
+            entries.push((label.clone(), action.clone()));
+            div()
+                .id(id)
+                .flex_none()
+                .min_h(px(menu_surface::ROW_HEIGHT))
+                .py(px(SWITCH_ROW_PADDING_Y))
+                .px(px(menu_surface::ROW_PADDING))
+                .rounded(px(menu_surface::ROW_RADIUS))
+                .flex()
+                .items_center()
+                .gap(px(menu_surface::ROW_GAP))
+                .when(highlight == Some(switch_at), |d| {
+                    d.bg(menu_surface::highlight())
+                })
+                .hover(|s| s.bg(menu_surface::highlight()))
+                .cursor_pointer()
+                .on_hover(
+                    cx.listener(move |this, h: &bool, _, cx| this.menu_hover(switch_at, *h, cx)),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.run_menu_action(action.clone(), window, cx)
+                }))
+                // in line with the other rows' labels
+                .child(div().size(px(menu_surface::ICON_SIZE)).flex_none())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .line_height(px(SWITCH_LABEL_LINE_HEIGHT))
+                        .text_size(px(menu_surface::TEXT_SIZE))
+                        .text_color(hex(if highlight == Some(switch_at) {
+                            theme::MUTED
+                        } else {
+                            theme::BODY
+                        }))
+                        .child(label.clone()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .relative()
+                        .w(px(32.))
+                        .h(px(18.))
+                        .rounded(px(9.))
+                        .bg(if installed {
+                            hex(theme::MUTED)
+                        } else {
+                            white(0.15)
+                        })
+                        .transitions(|t| t.bg(millis(150).with_easing(ease)))
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(2.))
+                                .left(px(if installed { 16. } else { 2. }))
+                                .size(px(14.))
+                                .rounded_full()
+                                .bg(if installed {
+                                    hex(theme::DARK_BACKGROUND)
+                                } else {
+                                    hex(theme::MUTED)
+                                })
+                                .transitions(|t| {
+                                    t.left(millis(150).with_easing(ease))
+                                        .bg(millis(150).with_easing(ease))
+                                }),
+                        ),
+                )
+        })
+        .collect::<Vec<_>>();
         let clear_at = entries.len();
         if filters_active {
             entries.push((
@@ -2943,7 +2964,7 @@ impl LibraryPage {
                     .child(list)
             })
             .child(separator())
-            .child(switch)
+            .children(switches)
             .when(filters_active, |d| {
                 d.child(separator()).child(
                     item(

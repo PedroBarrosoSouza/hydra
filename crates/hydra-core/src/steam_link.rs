@@ -398,7 +398,218 @@ pub fn link_installed(
     outcome
 }
 
+/// Reconcile Steam's local inventory without importing an account's owned games.
+pub fn discover_installed(db: &Db, paths: &SteamPaths) -> bool {
+    reconcile_installed(
+        db,
+        paths,
+        steam_apps::installed_apps(&paths.libraries),
+        None,
+    )
+}
+
+/// Reconcile only the manifests affected by a watch event.
+pub fn discover_changed(db: &Db, paths: &SteamPaths, app_ids: &[String]) -> bool {
+    let keys = app_ids.iter().map(|id| keys::game("steam", id)).collect();
+    let apps = app_ids
+        .iter()
+        .filter_map(|id| steam_apps::find_installed_app(id, &paths.libraries))
+        .collect();
+    reconcile_installed(db, paths, apps, Some(&keys))
+}
+
+fn reconcile_installed(
+    db: &Db,
+    paths: &SteamPaths,
+    apps: Vec<steam_apps::InstalledApp>,
+    affected_keys: Option<&HashSet<String>>,
+) -> bool {
+    let ids = apps.iter().map(|app| app.app_id.clone()).collect();
+    let infos = paths.app_infos(ids);
+    let installs: HashMap<_, _> = apps
+        .into_iter()
+        .filter(|app| steam_apps::is_game(infos.get(&app.app_id)))
+        .map(|app| {
+            let executable = infos
+                .get(&app.app_id)
+                .and_then(|info| steam_apps::resolve_executable(info, &app.install_directory));
+            (keys::game("steam", &app.app_id), (app, executable))
+        })
+        .collect();
+
+    library_actions::with_write_lock(|| {
+        let Ok(records) = db.entries::<Obj>(keys::GAMES) else {
+            return false;
+        };
+        let claimed: Vec<_> = records
+            .iter()
+            .filter(|(_, row)| !flag(row, "isDeleted") && text(row, "shop") != Some("steam"))
+            .filter_map(|(_, row)| text(row, "executablePath").map(Path::new))
+            .collect();
+        let existing: HashMap<_, _> = records
+            .iter()
+            .map(|(key, row)| (key.as_str(), row))
+            .collect();
+        let mut changed = false;
+        for (key, row) in &records {
+            if affected_keys.is_none_or(|keys| keys.contains(key))
+                && flag(row, "steamInstalled")
+                && !installs.contains_key(key)
+            {
+                let mut row = row.clone();
+                row.remove("steamInstalled");
+                if let Some(path) = text(&row, "executablePath")
+                    && is_stale_library_executable(path, &paths.libraries)
+                    && !library_actions::is_manual_executable(&row, path)
+                {
+                    row.insert("executablePath".into(), Value::Null);
+                    row.insert("executablePathUpdatedAt".into(), Value::Null);
+                    row.insert("installedSizeInBytes".into(), Value::Null);
+                }
+                changed |= db.put_in(keys::GAMES, key, &row).is_ok();
+            }
+        }
+        for (key, (app, executable)) in installs {
+            let previous = existing.get(key.as_str()).copied();
+            if previous.is_some_and(|row| flag(row, "isDeleted")) {
+                continue;
+            }
+            if previous.is_none()
+                && claimed
+                    .iter()
+                    .any(|path| steam_apps::is_inside(path, &app.install_directory))
+            {
+                continue;
+            }
+            let title = app
+                .name
+                .as_deref()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or(&app.app_id);
+            let mut row = previous.cloned().unwrap_or_else(|| {
+                json!({
+                    "shop": "steam",
+                    "objectId": app.app_id,
+                    "title": title,
+                    "remoteId": null,
+                    "isDeleted": false,
+                    "steamLocalDiscovery": true,
+                    "playTimeInMilliseconds": 0,
+                    "addedToLibraryAt": library_actions::now_iso(),
+                })
+                .as_object()
+                .unwrap()
+                .clone()
+            });
+            row.insert("steamInstalled".into(), Value::Bool(true));
+            if text(&row, "executablePath").is_none()
+                && let Some(executable) = executable
+            {
+                row.insert("executablePath".into(), json!(executable.to_string_lossy()));
+                row.insert(
+                    "executablePathUpdatedAt".into(),
+                    json!(library_actions::now_iso()),
+                );
+            }
+            if previous != Some(&row) {
+                changed |= db.put_in(keys::GAMES, &key, &row).is_ok();
+            }
+        }
+        changed
+    })
+}
+
+/// Fetch Hydra's catalogue artwork off the watcher thread. The normal shop
+/// cache also serves these assets to the rest of the app.
+pub fn hydrate_installed_artwork(db: &Db, api: &HydraApi, app_ids: &[String]) -> bool {
+    use rayon::prelude::*;
+
+    app_ids
+        .par_iter()
+        .map(|id| match scan::game_assets(db, api, id) {
+            Ok(assets) => assets.is_some(),
+            Err(error) => {
+                log::debug!(target: "steam-sync", "Could not load artwork for {id}: {error}");
+                false
+            }
+        })
+        .reduce(|| false, |a, b| a || b)
+}
+
+/// Installed Steam IDs eligible for catalogue artwork.
+pub fn installed_artwork_ids(db: &Db) -> Vec<String> {
+    db.values::<Obj>(keys::GAMES)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|game| is_steam_game(game) && flag(game, "steamInstalled"))
+        .filter_map(|game| {
+            let id = text(&game, "objectId")?;
+            steam_apps::is_valid_app_id(id).then(|| id.to_string())
+        })
+        .collect()
+}
+
 /// Whether the Steam game is in the library and not deleted.
 pub fn is_library_game(db: &Db, steam_app_id: &str) -> bool {
     game(db, steam_app_id).is_some_and(|g| is_steam_game(&g))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::Collection;
+
+    #[test]
+    fn discovers_installed_games_without_an_account_or_executable() {
+        let root = std::env::temp_dir().join(format!("hydra-steam-{}", uuid::Uuid::new_v4()));
+        let steamapps = root.join("steamapps");
+        let second = root.join("secondary");
+        for folder in [&steamapps, &second.join("steamapps")] {
+            std::fs::create_dir_all(folder.join("common/Test Game")).unwrap();
+            std::fs::write(
+                folder.join("appmanifest_42.acf"),
+                r#""AppState" { "appid" "42" "name" "Test Game" "StateFlags" "4" "installdir" "Test Game" }"#,
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            steamapps.join("appmanifest_43.acf"),
+            r#""AppState" { "appid" "43" "name" "Downloading" "StateFlags" "2" "installdir" "Test Game" }"#,
+        )
+        .unwrap();
+        let db = Db::open(root.join("db")).unwrap();
+        let paths = SteamPaths {
+            steam: None,
+            libraries: vec![root.clone(), second.clone()],
+        };
+        assert!(discover_installed(&db, &paths));
+        let rows = crate::library::load_library(&db, Collection::Visible, None).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title(), "Test Game");
+        assert_eq!(crate::library::game_source(&rows[0]), "steam");
+        assert!(rows[0].is_installed());
+        assert!(rows[0].executable_path().is_none());
+        assert_eq!(
+            rows[0].str("steamFallbackCoverUrl"),
+            Some(crate::library_sync::steam_cover_url("42").as_str())
+        );
+        assert_eq!(installed_artwork_ids(&db), ["42"]);
+        assert!(
+            crate::library_sync::upload_candidates(&db.entries(keys::GAMES).unwrap()).is_empty()
+        );
+        assert!(!discover_installed(&db, &paths));
+
+        std::fs::remove_file(steamapps.join("appmanifest_42.acf")).unwrap();
+        assert!(!discover_installed(&db, &paths));
+        std::fs::remove_file(second.join("steamapps/appmanifest_42.acf")).unwrap();
+        assert!(!discover_changed(&db, &paths, &["43".to_string()]));
+        assert!(discover_changed(&db, &paths, &["42".to_string()]));
+        assert!(
+            crate::library::load_library(&db, Collection::Visible, None)
+                .unwrap()
+                .is_empty()
+        );
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

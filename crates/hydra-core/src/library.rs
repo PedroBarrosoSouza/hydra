@@ -116,11 +116,15 @@ impl LibraryGame {
     }
     pub fn is_installed(&self) -> bool {
         self.executable_path().is_some()
+            || self.flag("steamInstalled")
+            || self.flag("epicStoreInstalled")
             || self.get("installedSizeInBytes").is_some()
             || (self.shop() == "launchbox" && self.discs_len() > 0)
     }
     pub fn is_playable(&self) -> bool {
-        self.executable_path().is_some() || (self.shop() == "launchbox" && self.discs_len() > 0)
+        self.executable_path().is_some()
+            || (cfg!(windows) && self.shop() == "epic" && self.flag("epicStoreInstalled"))
+            || (self.shop() == "launchbox" && self.discs_len() > 0)
     }
     fn discs_len(&self) -> usize {
         self.get("discs")
@@ -199,19 +203,41 @@ fn contextual_epic_game(mut game: Obj, context: Option<&AuthContext>) -> Obj {
         return game;
     }
     let scope = game.get("epicImportScope").and_then(Value::as_object);
-    if let (Some(context), Some(scope)) = (context, scope)
-        && scope.get("environment").and_then(Value::as_str) == Some(context.environment.as_str())
-        && scope.get("userId").and_then(Value::as_str) == Some(context.user_id.as_str())
-    {
+    if epic_scope_matches(scope, context) {
         return game;
+    }
+    if game.get("source").and_then(Value::as_str) == Some("epic")
+        && truthy(game.get("epicStoreInstalled"))
+    {
+        // The visible record contains only facts about this PC's official
+        // installation. The original account's record remains in storage.
+        let mut installation: Obj = ["shop", "objectId", "isDeleted", "epicStoreInstalled"]
+            .into_iter()
+            .filter_map(|key| game.remove(key).map(|value| (key.into(), value)))
+            .collect();
+        if let Some(title) = game.remove("epicStoreTitle") {
+            installation.insert("title".into(), title);
+        }
+        installation.insert("epicLocalDiscovery".into(), Value::Bool(true));
+        installation.insert("isLocalEpicProjection".into(), Value::Bool(true));
+        return installation;
     }
     game.insert("hasActiveEpicImport".into(), Value::Bool(false));
     game.insert("epicPlayTimeInMilliseconds".into(), Value::from(0));
     game.remove("epicImportScope");
-    if game.get("source").and_then(Value::as_str) == Some("epic") {
+    if game.get("source").and_then(Value::as_str) == Some("epic")
+        && !truthy(game.get("epicStoreInstalled"))
+    {
         game.insert("isDeleted".into(), Value::Bool(true));
     }
     game
+}
+
+/// Whether an Epic import belongs to the current Hydra account.
+pub fn epic_scope_matches(scope: Option<&Obj>, context: Option<&AuthContext>) -> bool {
+    matches!((scope, context), (Some(scope), Some(context))
+        if scope.get("environment").and_then(Value::as_str) == Some(context.environment.as_str())
+        && scope.get("userId").and_then(Value::as_str) == Some(context.user_id.as_str()))
 }
 
 /// The shop assets with the selected artwork's URLs in place, plus
@@ -258,9 +284,13 @@ pub fn load_library(
     let stored: Vec<(String, Obj)> = db.entries(keys::GAMES)?;
     let entries: Vec<(String, Obj)> = stored
         .into_iter()
-        .filter(|(_, game)| belongs_to(game, collection))
         .map(|(key, game)| (key, contextual_epic_game(game, auth)))
-        .filter(|(_, game)| !truthy(game.get("isDeleted")))
+        .filter(|(_, game)| {
+            belongs_to(game, collection)
+                && (!truthy(game.get("steamLocalDiscovery")) || truthy(game.get("steamInstalled")))
+                && (!truthy(game.get("epicLocalDiscovery"))
+                    || truthy(game.get("epicStoreInstalled")))
+        })
         .collect();
 
     // One scan per sublevel: point lookups in LevelDB cost far more than a
@@ -283,9 +313,10 @@ pub fn load_library(
             ),
             None => key.clone(),
         };
-        let download: Option<Obj> = downloads.get(&key).cloned();
+        let private_data = !truthy(game.get("isLocalEpicProjection"));
+        let download: Option<Obj> = downloads.get(&key).filter(|_| private_data).cloned();
         let shop_assets: Option<Obj> = assets.get(&catalogue_key).cloned();
-        let selection: Option<Obj> = selections.get(&key).cloned();
+        let selection: Option<Obj> = selections.get(&key).filter(|_| private_data).cloned();
 
         let shop = game
             .get("shop")
@@ -374,6 +405,16 @@ pub fn load_library(
             "objectId",
             game.get("objectId").cloned().unwrap_or(Value::Null),
         );
+        if truthy(game.get("steamInstalled"))
+            && let Some(app_id) = row
+                .str("objectId")
+                .filter(|id| crate::steam_apps::is_valid_app_id(id))
+        {
+            row.set(
+                "steamFallbackCoverUrl",
+                Value::String(crate::library_sync::steam_cover_url(app_id)),
+            );
+        }
         row.set_opt(
             "unlockedAchievementCount",
             game.get("unlockedAchievementCount").cloned(),
@@ -398,6 +439,7 @@ pub fn load_library(
             "title",
             composed_title
                 .map(|t| Value::String(t.to_string()))
+                .or_else(|| game.get("epicStoreTitle").cloned())
                 .or_else(|| game.get("title").cloned())
                 .unwrap_or(Value::Null),
         );
@@ -634,11 +676,7 @@ fn select_operational(games: &[LibraryGame], running: &HashSet<String>) -> usize
             |g: &LibraryGame| running.contains(g.id()) || running.contains(&g.identity_key());
         is_running(b)
             .cmp(&is_running(a))
-            .then(
-                b.executable_path()
-                    .is_some()
-                    .cmp(&a.executable_path().is_some()),
-            )
+            .then(b.is_playable().cmp(&a.is_playable()))
             .then(store_priority(a.shop()).cmp(&store_priority(b.shop())))
             .then(a.identity_key().cmp(&b.identity_key()))
     });
@@ -854,6 +892,8 @@ fn project_group(members: Vec<LibraryGame>, running: &HashSet<String>) -> Presen
     let any = |field: &str| Value::Bool(members.iter().any(|m| m.flag(field)));
     for field in [
         "hasActiveSteamImport",
+        "steamInstalled",
+        "epicStoreInstalled",
         "hasActiveEpicImport",
         "favorite",
         "isPinned",
@@ -1129,9 +1169,11 @@ impl Category {
 
 /// Where the game came from: an Epic or Steam import, else Hydra.
 pub fn game_source(game: &LibraryGame) -> &'static str {
-    if game.shop() == "epic" && game.flag("hasActiveEpicImport") {
+    if game.shop() == "epic"
+        && (game.flag("hasActiveEpicImport") || game.flag("epicStoreInstalled"))
+    {
         "epic"
-    } else if game.0.get("hasActiveSteamImport") == Some(&Value::Bool(true)) {
+    } else if game.flag("hasActiveSteamImport") || game.flag("steamInstalled") {
         "steam"
     } else {
         "hydra"
@@ -1188,10 +1230,9 @@ pub fn available_sources(games: &[Presentation]) -> (Vec<&'static str>, bool) {
     let mut imported = false;
     for group in games {
         for member in &group.members {
-            set.insert(game_source(member));
-            if member.0.get("hasActiveSteamImport") == Some(&Value::Bool(true))
-                || (member.shop() == "epic" && member.flag("hasActiveEpicImport"))
-            {
+            let source = game_source(member);
+            set.insert(source);
+            if source != "hydra" {
                 imported = true;
             }
         }
@@ -1212,15 +1253,9 @@ pub fn badge_source(group: &Presentation) -> Option<&'static str> {
         .iter()
         .filter(|m| !m.flag("isDeleted"))
         .collect();
-    if active
-        .iter()
-        .any(|m| m.0.get("hasActiveSteamImport") == Some(&Value::Bool(true)))
-    {
+    if active.iter().any(|m| game_source(m) == "steam") {
         Some("steam")
-    } else if active
-        .iter()
-        .any(|m| m.0.get("hasActiveEpicImport") == Some(&Value::Bool(true)))
-    {
+    } else if active.iter().any(|m| game_source(m) == "epic") {
         Some("epic")
     } else {
         None
@@ -1289,4 +1324,39 @@ fn fold_diacritic(ch: char) -> char {
         }
     }
     ch
+}
+
+#[cfg(test)]
+mod local_epic_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn foreign_epic_import_projects_only_the_local_installation() {
+        let stored = json!({
+            "shop": "epic", "objectId": "namespace:item", "source": "epic",
+            "title": "Account title", "epicStoreTitle": "Local title",
+            "hasActiveEpicImport": true, "epicStoreInstalled": true,
+            "epicImportScope": {"environment": "production", "userId": "other"},
+            "epicInstallation": {}, "remoteId": "remote-id", "favorite": true,
+            "collectionIds": ["private"], "isConcealed": true,
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let shown = contextual_epic_game(stored.clone(), None);
+        assert!(belongs_to(&shown, Collection::Visible));
+        assert_eq!(shown.get("title"), Some(&json!("Local title")));
+        assert!(truthy(shown.get("epicStoreInstalled")));
+        for field in [
+            "favorite",
+            "collectionIds",
+            "epicInstallation",
+            "remoteId",
+            "epicImportScope",
+        ] {
+            assert!(!shown.contains_key(field));
+        }
+        assert!(truthy(stored.get("favorite")));
+    }
 }

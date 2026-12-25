@@ -102,6 +102,7 @@ pub struct PageFilters {
     pub sources: Vec<String>,
     pub platforms: Vec<String>,
     pub installed_only: bool,
+    pub hide_external: bool,
     pub collection: Option<String>,
     pub query: String,
 }
@@ -139,6 +140,7 @@ impl PageFilters {
             sources,
             platforms: parse_list(local_storage(db, "library-platforms")),
             installed_only: local_storage(db, "library-installed-only").as_deref() == Some("true"),
+            hide_external: local_storage(db, "library-hide-external").as_deref() == Some("true"),
             collection: local_storage(db, "library-collection").filter(|c| !c.is_empty()),
             query: String::new(),
         }
@@ -186,10 +188,9 @@ fn available_sources_rc(groups: &[Rc<Presentation>]) -> (Vec<&'static str>, bool
     let mut imported = false;
     for group in groups {
         for member in &group.members {
-            set.insert(library::game_source(member));
-            if member.0.get("hasActiveSteamImport") == Some(&Value::Bool(true))
-                || (member.shop() == "epic" && member.flag("hasActiveEpicImport"))
-            {
+            let source = library::game_source(member);
+            set.insert(source);
+            if source != "hydra" {
                 imported = true;
             }
         }
@@ -279,6 +280,13 @@ pub fn filter_ordered(groups: &[Rc<Presentation>], f: &PageFilters) -> Vec<Rc<Pr
         }
     }
     let mut out = filter_rc(&base, f.category, &effective_sources, &platforms);
+    if f.hide_external {
+        out.retain(|g| {
+            g.members
+                .iter()
+                .any(|member| library::game_source(member) == "hydra")
+        });
+    }
     if f.installed_only {
         out.retain(|g| g.game.is_installed());
     }
@@ -455,6 +463,7 @@ fn art_candidates<'a>(
         candidates.push((game.str("coverImageUrl"), selected("grid")));
     }
     candidates.push((game.str("libraryImageUrl"), false));
+    candidates.push((game.str("steamFallbackCoverUrl"), false));
     candidates.push((game.str("iconUrl"), false));
     candidates
         .into_iter()
@@ -632,12 +641,8 @@ pub fn card_info(group: &Presentation, prefs: &Value, i18n: &I18n) -> CardInfo {
         .iter()
         .filter(|m| !m.flag("isDeleted"))
         .collect();
-    let steam_import = active
-        .iter()
-        .any(|m| m.0.get("hasActiveSteamImport") == Some(&Value::Bool(true)));
-    let epic_import = active
-        .iter()
-        .any(|m| m.0.get("hasActiveEpicImport") == Some(&Value::Bool(true)));
+    let steam_import = active.iter().any(|m| library::game_source(m) == "steam");
+    let epic_import = active.iter().any(|m| library::game_source(m) == "epic");
     let play_ms = [
         "playTimeInMilliseconds",
         "steamPlayTimeInMilliseconds",
@@ -847,11 +852,11 @@ pub fn sidebar_row(group: &Presentation, prefs: &Value) -> SidebarRow {
         badge_both: group
             .members
             .iter()
-            .any(|m| m.0.get("hasActiveSteamImport") == Some(&Value::Bool(true)))
+            .any(|m| library::game_source(m) == "steam")
             && group
                 .members
                 .iter()
-                .any(|m| m.0.get("hasActiveEpicImport") == Some(&Value::Bool(true))),
+                .any(|m| library::game_source(m) == "epic"),
         download_state,
     }
 }

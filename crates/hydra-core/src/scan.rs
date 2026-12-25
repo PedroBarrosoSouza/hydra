@@ -701,6 +701,7 @@ pub fn add_outside_library(
         keep("addedToLibraryAt", json!(now_iso())),
     );
     game.insert("platform".into(), keep("platform", Value::Null));
+    game.remove("steamLocalDiscovery");
     let game = with_executable(game, executable_path);
     db.put_in(keys::GAMES, &key, &game).ok()?;
     let _ = library_actions::create_game(db, api, &game);
@@ -713,6 +714,30 @@ pub fn add_outside_library(
         icon_url: str_of(&game, "iconUrl"),
         shop: SHOP.to_string(),
         object_id: object_id.to_string(),
+    })
+}
+
+/// Explicitly keeping a detected game preserves its path and local metadata.
+fn promote_steam_discovery(db: &Db, key: &str) -> Option<(Obj, FoundGame)> {
+    library_actions::with_write_lock(|| {
+        let mut game: Obj = db.get_in(keys::GAMES, key)?;
+        if game.get("isDeleted").and_then(Value::as_bool) == Some(true)
+            || game.get("steamLocalDiscovery").and_then(Value::as_bool) != Some(true)
+            || game.get("steamInstalled").and_then(Value::as_bool) != Some(true)
+        {
+            return None;
+        }
+        let object_id = str_of(&game, "objectId")?;
+        let found = FoundGame {
+            title: str_of(&game, "title").unwrap_or_else(|| object_id.clone()),
+            executable_path: str_of(&game, "executablePath").unwrap_or_default(),
+            icon_url: str_of(&game, "iconUrl"),
+            shop: SHOP.to_string(),
+            object_id,
+        };
+        game.remove("steamLocalDiscovery");
+        db.put_in(keys::GAMES, key, &game).ok()?;
+        Some((game, found))
     })
 }
 
@@ -989,7 +1014,7 @@ pub fn run(
     for (id, path) in outside.order {
         to_add.set(id, path);
     }
-    let added = if cancel.load(Ordering::Relaxed) {
+    let mut added = if cancel.load(Ordering::Relaxed) {
         Vec::new()
     } else {
         to_add
@@ -998,6 +1023,21 @@ pub fn run(
             .filter_map(|(id, path)| add_outside_library(db, api, id, path))
             .collect()
     };
+    if include_defaults && add_to_library && !cancel.load(Ordering::Relaxed) {
+        // Read the current path after linking. It may be a manually selected
+        // executable, which promotion must preserve.
+        for (key, _) in games.iter().filter(|(_, game)| {
+            game.get("steamLocalDiscovery").and_then(Value::as_bool) == Some(true)
+        }) {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Some((game, found)) = promote_steam_discovery(db, key) {
+                let _ = library_actions::create_game(db, api, &game);
+                added.push(found);
+            }
+        }
+    }
     log::info!(
         "[ScanInstalledGames] Linked {} of {} games in the library, added {} new ones, {} need a choice",
         linked.len(),
@@ -1241,5 +1281,39 @@ pub fn title_from_executable(path: &str) -> String {
     match name.rfind('.') {
         Some(dot) if dot + 1 < name.len() => name[..dot].to_string(),
         _ => name.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+
+    #[test]
+    fn keeping_a_detected_game_preserves_its_existing_record() {
+        let dir = std::env::temp_dir().join(format!("hydra-scan-{}", uuid::Uuid::new_v4()));
+        let db = Db::open(&dir).unwrap();
+        let key = keys::game("steam", "42");
+        db.put_in(
+            keys::GAMES,
+            &key,
+            &json!({
+                "shop": "steam", "objectId": "42", "title": "Test",
+                "steamLocalDiscovery": true, "steamInstalled": true,
+                "remoteId": null, "executablePath": "user-selected.exe",
+                "favorite": true,
+            }),
+        )
+        .unwrap();
+        let (record, found) = promote_steam_discovery(&db, &key).unwrap();
+        assert_eq!(found.executable_path, "user-selected.exe");
+        assert_eq!(record.get("favorite"), Some(&Value::Bool(true)));
+        assert!(!record.contains_key("steamLocalDiscovery"));
+        assert!(promote_steam_discovery(&db, &key).is_none());
+        assert_eq!(
+            crate::library_sync::upload_candidates(&db.entries(keys::GAMES).unwrap()).len(),
+            1
+        );
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

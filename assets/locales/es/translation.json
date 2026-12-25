@@ -2484,6 +2484,7 @@
     "importing_classics_title": "Importando tus clásicos",
     "importing_classics_description": "Estamos escaneando tus carpetas de ROMs para traer de vuelta tus clásicos. Esto puede tardar un momento.",
     "all_consoles": "Todas las consolas",
+    "hide_external_games": "Ocultar juegos de otras plataformas",
     "show_installed_only": "Mostrar solo instalados",
     "selected_consoles_one": "{{count}} consola seleccionada",
     "selected_consoles_other": "{{count}} consolas seleccionadas",

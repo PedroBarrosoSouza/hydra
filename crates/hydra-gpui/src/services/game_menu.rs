@@ -102,17 +102,6 @@ fn with_open<R>(f: impl FnOnce(&mut Open) -> R) -> Option<R> {
     OPEN.with(|o| o.borrow_mut().as_mut().map(f))
 }
 
-/// An executable path, or a classics game with discs.
-fn can_play(group: &Presentation) -> bool {
-    let game = &group.game;
-    game.executable_path().is_some_and(|p| !p.is_empty())
-        || (game.shop() == "launchbox"
-            && game
-                .get("discs")
-                .and_then(Value::as_array)
-                .is_some_and(|d| !d.is_empty()))
-}
-
 /// Remove files' Hydra target: the member with a download folder.
 fn remove_files_target(group: &Presentation) -> Option<(String, String)> {
     group.members.iter().find_map(|m| {
@@ -178,7 +167,7 @@ fn items(open: &Open, cx: &App) -> Vec<Item> {
         .str("downloadGameId")
         .is_some_and(super::deleting::is_deleting)
         || deleting;
-    let playable = can_play(group);
+    let playable = game.is_playable();
 
     let mut collection_items = vec![
         Item::new(
@@ -681,7 +670,7 @@ fn activated(id: &str, window: &mut Window, cx: &mut App) {
         "play" => {
             if games::is_running(game.id(), cx) {
                 games::close(game.shop(), game.object_id());
-            } else if can_play(&group) {
+            } else if game.is_playable() {
                 // classics launch through their emulator
                 games::play(game.shop(), game.object_id(), cx);
             } else {

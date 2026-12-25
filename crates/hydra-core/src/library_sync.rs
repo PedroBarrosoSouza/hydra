@@ -280,6 +280,8 @@ fn merge_existing_game(
     can_reconcile_custom_artwork: bool,
 ) -> Obj {
     let mut game = local.clone();
+    game.remove("steamLocalDiscovery");
+    game.remove("epicLocalDiscovery");
     merge_catalogue_metadata(&mut game, Some(local), remote);
     if truthy(remote.get("catalogueGame")) {
         for key in ["title", "iconUrl", "libraryHeroImageUrl", "logoImageUrl"] {
@@ -546,9 +548,13 @@ fn remote_cover_image_url(remote: &Obj) -> Value {
         Some(Value::Number(n)) => n.to_string(),
         _ => "undefined".into(),
     };
-    Value::String(format!(
+    Value::String(steam_cover_url(&object_id))
+}
+
+pub(crate) fn steam_cover_url(object_id: &str) -> String {
+    format!(
         "https://shared.steamstatic.com/store_item_assets/steam/apps/{object_id}/library_600x900_2x.jpg"
-    ))
+    )
 }
 
 /// An Epic game keeps the cached default artwork of each kind that has a
@@ -1356,6 +1362,8 @@ pub fn upload_candidates(games: &[(String, Obj)]) -> Vec<(String, Obj)> {
         .iter()
         .filter(|(_, game)| {
             !truthy(game.get("isDeleted"))
+                && !truthy(game.get("steamLocalDiscovery"))
+                && !truthy(game.get("epicLocalDiscovery"))
                 && game.get("remoteId") == Some(&Value::Null)
                 && str_of(game, "shop") != Some("custom")
                 && str_of(game, "source") != Some("epic")
@@ -1428,6 +1436,8 @@ pub fn upload_local_games(
                 .filter_map(|(key, _)| db.get_in::<Obj>(keys::GAMES, key))
                 .filter(|game| {
                     !truthy(game.get("isDeleted"))
+                        && !truthy(game.get("steamLocalDiscovery"))
+                        && !truthy(game.get("epicLocalDiscovery"))
                         && game.get("remoteId") == Some(&Value::Null)
                         && str_of(game, "source") != Some("epic")
                 })
@@ -1483,6 +1493,8 @@ pub fn merge_imported_profile_game(
     collection_order_revision: Option<u64>,
 ) -> Obj {
     let mut game = local.clone();
+    game.remove("steamLocalDiscovery");
+    game.remove("epicLocalDiscovery");
     merge_catalogue_metadata(&mut game, Some(local), remote);
     let keep_null = str_of(local, "source") == Some("hydra")
         && local.get("remoteId") == Some(&Value::Null)

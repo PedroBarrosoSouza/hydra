@@ -51,6 +51,7 @@ pub fn parse_legendary_installed_game(input: &Value) -> Option<StoreInstall> {
         install_location: text("install_path")?,
         namespace: None,
         item_id: None,
+        display_name: text("title"),
     })
 }
 

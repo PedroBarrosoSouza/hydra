@@ -1,22 +1,22 @@
-//! The Steam install watcher and the executable refresh around it: Steam's
+//! Local Steam discovery and executable refresh. Steam's
 //! `steamapps` folders (and `config`) are watched for app manifests and
 //! `libraryfolders.vdf`; a changed manifest refreshes that library game's
 //! executable 3s and again 30s later, a changed library list watches the
-//! new folders, and the library reloads when a game got or lost its
-//! executable.
+//! new folders. Startup and manifest changes reconcile the installed inventory
+//! as well, including games that Hydra has not seen before.
 //!
 //! The watched folders' file lists (names, sizes, modification times of the
 //! manifests only) are polled every 2 seconds on one background thread,
 //! which sees the changes without a file-watching dependency. The refreshes
 //! go through `hydra_core::steam_link`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use hydra_core::api::HydraApi;
 use hydra_core::steam_link::{self, SteamPaths};
+use hydra_core::{api::HydraApi, steam_apps};
 use hydra_db::Db;
 
 const MANIFEST_CHECK_DELAY: Duration = Duration::from_millis(3000);
@@ -31,7 +31,7 @@ type Snapshot = HashMap<String, (u64, Option<SystemTime>)>;
 #[derive(Default)]
 struct Watch {
     handles: Option<(Arc<Db>, Arc<HydraApi>)>,
-    directories: HashMap<PathBuf, Snapshot>,
+    directories: HashMap<PathBuf, Option<Snapshot>>,
     check_timers: HashMap<String, Instant>,
     recheck_timers: HashMap<String, Instant>,
     rewatch_at: Option<Instant>,
@@ -93,7 +93,8 @@ fn snapshot(directory: &Path) -> std::io::Result<Snapshot> {
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let relevant = name == LIBRARY_FOLDERS_FILE_NAME || steam_link_app_id(&name).is_some();
+            let relevant = name == LIBRARY_FOLDERS_FILE_NAME
+                || steam_apps::app_id_from_manifest(&name).is_some();
             if !relevant {
                 return None;
             }
@@ -102,14 +103,6 @@ fn snapshot(directory: &Path) -> std::io::Result<Snapshot> {
                 .then(|| (name, (meta.len(), meta.modified().ok())))
         })
         .collect())
-}
-
-/// The app id in a manifest's file name: `appmanifest_<digits>.acf…`
-fn steam_link_app_id(file_name: &str) -> Option<String> {
-    let lower = file_name.to_ascii_lowercase();
-    let rest = lower.strip_prefix("appmanifest_")?;
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    (!digits.is_empty() && rest[digits.len()..].starts_with(".acf")).then_some(digits)
 }
 
 /// The files that differ between two looks at a folder.
@@ -135,7 +128,7 @@ fn on_file_changed(w: &mut Watch, file_name: &str, now: Instant) {
         w.rewatch_at = Some(now + MANIFEST_CHECK_DELAY);
         return;
     }
-    let Some(app_id) = steam_link_app_id(file_name) else {
+    let Some(app_id) = steam_apps::app_id_from_manifest(file_name) else {
         return;
     };
     w.check_timers
@@ -146,6 +139,7 @@ fn on_file_changed(w: &mut Watch, file_name: &str, now: Instant) {
 
 /// The watcher's thread: rewatch, poll, run what is due.
 fn run() {
+    let mut artwork_requested = HashSet::new();
     loop {
         std::thread::sleep(TICK);
         let now = Instant::now();
@@ -178,7 +172,7 @@ fn run() {
             (w.handles.clone(), due)
         });
         let Some((db, api)) = handles else { continue };
-        if due.is_empty() {
+        if due.is_empty() && !rewatch {
             continue;
         }
         let paths = SteamPaths::detect();
@@ -186,8 +180,24 @@ fn run() {
         for app_id in &due {
             changed |= refresh_installed_state(&db, &api, &paths, app_id);
         }
+        changed |= if rewatch {
+            steam_link::discover_installed(&db, &paths)
+        } else {
+            steam_link::discover_changed(&db, &paths, &due)
+        };
         if changed {
             crate::ui_thread::invoke(crate::shell::reload_library);
+        }
+        let artwork: Vec<_> = steam_link::installed_artwork_ids(&db)
+            .into_iter()
+            .filter(|id| artwork_requested.insert(id.clone()))
+            .collect();
+        if !artwork.is_empty() {
+            std::thread::spawn(move || {
+                if steam_link::hydrate_installed_artwork(&db, &api, &artwork) {
+                    crate::ui_thread::invoke(crate::shell::reload_library);
+                }
+            });
         }
     }
 }
@@ -257,16 +267,22 @@ fn rewatch_libraries() {
     if let Some(steam) = &paths.steam {
         directories.push(steam.join("config"));
     }
+    with(|w| {
+        w.directories
+            .retain(|directory, _| directories.contains(directory))
+    });
     for directory in directories {
         if with(|w| w.directories.contains_key(&directory)) {
             continue;
         }
-        match snapshot(&directory) {
-            Ok(files) => with(|w| {
-                w.directories.insert(directory, files);
-            }),
-            Err(error) => log_unwatchable("Failed to watch", &directory, &error),
-        }
+        let files = match snapshot(&directory) {
+            Ok(files) => Some(files),
+            Err(error) => {
+                log_unwatchable("Failed to watch", &directory, &error);
+                None
+            }
+        };
+        with(|w| w.directories.insert(directory, files));
     }
 }
 
@@ -286,8 +302,7 @@ fn log_unwatchable(action: &str, directory: &Path, error: &std::io::Error) {
     }
 }
 
-/// One look at every watched folder; a folder that can't be read any more
-/// stops being watched.
+/// Poll offline libraries too, so a reconnected drive is discovered again.
 fn poll(now: Instant) {
     let directories: Vec<PathBuf> = with(|w| {
         if w.last_poll
@@ -301,18 +316,26 @@ fn poll(now: Instant) {
     for directory in directories {
         let after = snapshot(&directory);
         with(|w| {
-            let after = match after {
-                Ok(after) => after,
-                Err(error) => {
-                    log_unwatchable("Stopped watching", &directory, &error);
-                    w.directories.remove(&directory);
-                    return;
-                }
-            };
-            let Some(before) = w.directories.insert(directory.clone(), after.clone()) else {
+            let Some(previous) = w.directories.get_mut(&directory) else {
                 return;
             };
-            for file in changed_files(&before, &after) {
+            let before = previous.take();
+            let after = match after {
+                Ok(after) => Some(after),
+                Err(error) => {
+                    if before.is_some() {
+                        log_unwatchable("Lost access to", &directory, &error);
+                    }
+                    None
+                }
+            };
+            let empty = Snapshot::new();
+            let changed = changed_files(
+                before.as_ref().unwrap_or(&empty),
+                after.as_ref().unwrap_or(&empty),
+            );
+            *previous = after;
+            for file in changed {
                 on_file_changed(w, &file, now);
             }
         });

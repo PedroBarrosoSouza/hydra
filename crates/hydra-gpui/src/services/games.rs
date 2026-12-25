@@ -295,11 +295,40 @@ pub fn play_member(
     let db = app::db();
     let key = keys::game(shop, object_id);
     let game: Option<Value> = db.get_in(keys::GAMES, &key);
+    let official_epic = cfg!(windows)
+        && shop == "epic"
+        && game.as_ref().is_some_and(|g| {
+            g.get("epicStoreInstalled").and_then(Value::as_bool) == Some(true)
+                && g.get("isDeleted").and_then(Value::as_bool) != Some(true)
+        });
     let managed_epic = shop == "epic"
         && game
             .as_ref()
             .and_then(|g| g.get("epicInstallation"))
             .is_some_and(|i| !i.is_null());
+    if official_epic
+        && (!managed_epic
+            || !hydra_core::library::epic_scope_matches(
+                game.as_ref()
+                    .and_then(|g| g.get("epicImportScope"))
+                    .and_then(Value::as_object),
+                hydra_core::library_sync::auth_context(&db).as_ref(),
+            ))
+    {
+        let object_id = object_id.to_string();
+        ui_thread::spawn(
+            "launch-epic-store-game",
+            move || super::epic_managed::launch_store_game(&object_id),
+            |result, cx| {
+                track_launch(Shop::Epic, result.is_ok());
+                if let Err(error) = result {
+                    log::warn!("[epic] Could not start the official launcher: {error}");
+                    toast::error(tr("game_details.epic_launch_failed"), cx);
+                }
+            },
+        );
+        return;
+    }
     // the game launcher window
     crate::game_launcher::open(shop, object_id, cx);
     if managed_epic {

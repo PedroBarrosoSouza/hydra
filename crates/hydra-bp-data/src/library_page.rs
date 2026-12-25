@@ -230,20 +230,14 @@ pub fn filter_counts(library: &[Presentation]) -> FilterCounts {
 }
 
 pub fn is_playable(game: &LibraryGame) -> bool {
-    if game.shop() == "launchbox" {
-        return game
-            .get("discs")
-            .and_then(Value::as_array)
-            .is_some_and(|discs| !discs.is_empty());
-    }
-    game.flag("executablePath")
+    game.is_playable()
 }
 
 pub fn matches_secondary_filter(game: &LibraryGame, filter: SecondaryFilter) -> bool {
     match filter {
         SecondaryFilter::AllGames => true,
-        SecondaryFilter::Installed => is_playable(game),
-        SecondaryFilter::NotInstalled => !is_playable(game),
+        SecondaryFilter::Installed => game.is_installed(),
+        SecondaryFilter::NotInstalled => !game.is_installed(),
         SecondaryFilter::NeverPlayed => game.displayed_play_time() <= 0.0,
     }
 }

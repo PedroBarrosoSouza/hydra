@@ -37,6 +37,7 @@ pub(super) enum MenuAction {
     Source(String),
     Platform(String),
     InstalledOnly,
+    HideExternal,
     ClearFilters,
     /// The custom sort's "Reset custom order" (its confirmation).
     ResetOrder,
@@ -263,11 +264,16 @@ impl LibraryPage {
                 self.filters.installed_only = !self.filters.installed_only;
                 self.filters_changed(true, true);
             }
+            MenuAction::HideExternal => {
+                self.filters.hide_external = !self.filters.hide_external;
+                self.filters_changed(true, true);
+            }
             MenuAction::ClearFilters => {
                 self.filters.collection = None;
                 self.filters.sources.clear();
                 self.filters.platforms.clear();
                 self.filters.installed_only = false;
+                self.filters.hide_external = false;
                 self.close_menu(true, window, cx);
                 self.filters_changed(true, true);
             }

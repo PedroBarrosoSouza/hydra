@@ -540,6 +540,7 @@ pub fn init(user_data: &Path) {
     if let Some(shared) = shared() {
         super::epic_managed::build(shared);
     }
+    super::epic_managed::start_store_watch();
     if let Some(db) = Some(crate::app::db())
         && let Ok(mut auth) = AUTH.lock()
     {

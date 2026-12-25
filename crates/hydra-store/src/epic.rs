@@ -81,6 +81,91 @@ fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str)
 }
 
+/// The official store artwork for a local install. Launcher item IDs can
+/// differ from offer item IDs, even within the same product namespace.
+pub fn installed_artwork(
+    client: &reqwest::blocking::Client,
+    object_id: &str,
+    installed_title: &str,
+) -> Result<Option<Value>, String> {
+    let Some((namespace, item_id)) = object_id.split_once(':') else {
+        return Ok(None);
+    };
+    let data = graphql(
+        client,
+        r#"query($namespace: String!, $locale: String!, $country: String!) {
+            Catalog { catalogOffers(namespace: $namespace, locale: $locale, params: {count: 50, country: $country}) {
+                elements { namespace title items { id namespace } keyImages { type url } }
+            } }
+        }"#,
+        json!({ "namespace": namespace, "locale": "en-US", "country": "US" }),
+    )?;
+    let Some(offers) = data
+        .pointer("/Catalog/catalogOffers/elements")
+        .and_then(Value::as_array)
+    else {
+        return Ok(None);
+    };
+    let Some(offer) = installed_offer(offers, namespace, item_id, installed_title) else {
+        return Ok(None);
+    };
+    let image = |types: &[&str]| {
+        types.iter().find_map(|kind| {
+            list(offer, "keyImages")
+                .iter()
+                .filter(|image| text(image, "type") == Some(kind))
+                .find_map(|image| text(image, "url").filter(|url| url.starts_with("https://")))
+        })
+    };
+    let cover = image(&["OfferImageTall", "DieselStoreFrontTall", "Thumbnail"]);
+    let hero = image(&["OfferImageWide", "DieselStoreFrontWide"]);
+    if cover.is_none() && hero.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(json!({
+        "title": text(offer, "title"),
+        "coverImageUrl": cover,
+        "libraryImageUrl": cover.or(hero),
+        "libraryHeroImageUrl": hero,
+    })))
+}
+
+fn installed_offer<'a>(
+    offers: &'a [Value],
+    namespace: &str,
+    item_id: &str,
+    installed_title: &str,
+) -> Option<&'a Value> {
+    let offers = || {
+        offers
+            .iter()
+            .filter(|offer| text(offer, "namespace") == Some(namespace))
+    };
+    let mut exact = offers().filter(|offer| {
+        list(offer, "items").iter().any(|item| {
+            text(item, "namespace") == Some(namespace) && text(item, "id") == Some(item_id)
+        })
+    });
+    if let Some(offer) = exact.next() {
+        return exact.next().is_none().then_some(offer);
+    }
+    let key = |title: &str| -> String {
+        title
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let title = key(installed_title);
+    if title.is_empty() {
+        return None;
+    }
+    let mut matches =
+        offers().filter(|offer| text(offer, "title").is_some_and(|name| key(name) == title));
+    let offer = matches.next()?;
+    matches.next().is_none().then_some(offer)
+}
+
 fn trimmed(value: &Value, key: &str) -> Option<String> {
     text(value, key)
         .map(str::trim)
@@ -687,4 +772,38 @@ fn absolute_url(value: &str) -> Option<String> {
     let base = reqwest::Url::parse("https://store.epicgames.com").ok()?;
     let url = base.join(value.trim()).ok()?;
     matches!(url.scheme(), "http" | "https").then(|| url.to_string())
+}
+
+#[cfg(test)]
+mod installed_artwork_tests {
+    use super::*;
+
+    #[test]
+    fn matches_a_launcher_item_to_an_unambiguous_store_title_in_its_namespace() {
+        let offer = json!({
+            "namespace": "game",
+            "title": "Sea of Stars: Sunset Edition",
+            "items": [{"namespace": "game", "id": "store-item"}]
+        });
+        let other = json!({"namespace": "other", "title": "Sea of Stars: Sunset Edition"});
+        let offers = [offer.clone(), other];
+        assert_eq!(
+            installed_offer(&offers, "game", "installed-item", "SeaofStarsSunsetEdition"),
+            Some(&offer)
+        );
+        assert_eq!(
+            installed_offer(&offers, "game", "store-item", ""),
+            Some(&offer)
+        );
+        assert!(installed_offer(&offers, "game", "installed-item", "Sea of Stars").is_none());
+        assert!(
+            installed_offer(
+                &[offer.clone(), offer],
+                "game",
+                "installed-item",
+                "SeaofStarsSunsetEdition"
+            )
+            .is_none()
+        );
+    }
 }

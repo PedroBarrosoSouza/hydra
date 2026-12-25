@@ -988,6 +988,12 @@ pub struct InstalledGames {
     pub unresolved_directories: Vec<PathBuf>,
 }
 
+/// Allow apps missing from the local app-info cache, as the manual scan does.
+pub(crate) fn is_game(info: Option<&AppInfo>) -> bool {
+    info.and_then(|info| info.kind.as_deref())
+        .is_none_or(|kind| kind == "game")
+}
+
 pub fn installed_games() -> InstalledGames {
     let empty = InstalledGames {
         executables: HashMap::new(),
@@ -1007,12 +1013,7 @@ pub fn installed_games() -> InstalledGames {
     });
     let games: Vec<&InstalledApp> = apps
         .iter()
-        .filter(|a| {
-            infos
-                .get(&a.app_id)
-                .and_then(|i| i.kind.as_deref())
-                .is_none_or(|k| k == "game")
-        })
+        .filter(|app| is_game(infos.get(&app.app_id)))
         .collect();
     let mut executables = HashMap::new();
     let mut unresolved = Vec::new();

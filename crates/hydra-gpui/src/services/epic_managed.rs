@@ -13,6 +13,7 @@
 //! `%PROGRAMDATA%` and `%LOCALAPPDATA%` for the Epic Games Store scan, so a
 //! fixture stands in for the store's install records.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -448,6 +449,101 @@ fn store_roots() -> (Option<PathBuf>, Option<PathBuf>) {
         std::env::var_os("PROGRAMDATA").map(PathBuf::from),
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
     )
+}
+
+/// The direct launch goes to the official launcher, which handles login and updates.
+pub(crate) fn launch_store_game(object_id: &str) -> std::result::Result<(), String> {
+    let (program_data, local_app_data) = store_roots();
+    let installs = store_installs::list(
+        program_data.as_deref(),
+        local_app_data.as_deref(),
+        &Cancel::new(),
+    );
+    let uri = store_installs::launch_uri(&installs, object_id)
+        .ok_or_else(|| "Epic Games Store installation not found".to_string())?;
+    super::checkout::open_external_checked(&uri)
+}
+
+/// Track the official launcher's library without requiring an Epic login.
+pub(crate) fn start_store_watch() {
+    if !cfg!(windows) {
+        return;
+    }
+    let (db, api) = (crate::app::db(), crate::app::api());
+    std::thread::Builder::new()
+        .name("epic-store-watch".into())
+        .spawn(move || {
+            let (program_data, local_app_data) = store_roots();
+            let cancel = Cancel::new();
+            let mut artwork_requested = HashSet::new();
+            while !CLOSING.load(Ordering::SeqCst) {
+                let installs = store_installs::list(
+                    program_data.as_deref(),
+                    local_app_data.as_deref(),
+                    &cancel,
+                );
+                let (changed, ids) = store_installs::reconcile_library(&db, &installs);
+                if changed {
+                    crate::ui_thread::invoke(crate::shell::reload_library);
+                }
+                let mut artwork_loaded = false;
+                for id in ids
+                    .into_iter()
+                    .filter(|id| artwork_requested.insert(id.clone()))
+                {
+                    artwork_loaded |= load_store_artwork(&db, &api, &id);
+                }
+                if artwork_loaded {
+                    crate::ui_thread::invoke(crate::shell::reload_library);
+                }
+                std::thread::sleep(Duration::from_secs(10));
+            }
+        })
+        .ok();
+}
+
+/// The Hydra catalogue wins. Fill its missing artwork from the official
+/// storefront, keeping the same Epic library identity.
+fn load_store_artwork(db: &hydra_db::Db, api: &hydra_core::api::HydraApi, id: &str) -> bool {
+    let key = keys::game("epic", id);
+    let mut assets = super::game_assets::get_game_assets(db, api, "epic", id, false)
+        .or_else(|| db.get_in::<Map<String, Value>>(keys::GAME_SHOP_ASSETS, &key))
+        .unwrap_or_default();
+    let had_assets = !assets.is_empty();
+    let filled = |assets: &Map<String, Value>, field: &str| {
+        assets
+            .get(field)
+            .and_then(Value::as_str)
+            .is_some_and(|url| !url.is_empty())
+    };
+    if filled(&assets, "coverImageUrl") || filled(&assets, "libraryImageUrl") {
+        return true;
+    }
+    let Some(game) = db.get_in::<Map<String, Value>>(keys::GAMES, &key) else {
+        return had_assets;
+    };
+    let title = game
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let Ok(Some(store)) =
+        hydra_store::epic::installed_artwork(&hydra_store::http_client(), id, title)
+    else {
+        return had_assets;
+    };
+    for field in [
+        "title",
+        "coverImageUrl",
+        "libraryImageUrl",
+        "libraryHeroImageUrl",
+    ] {
+        if !filled(&assets, field)
+            && let Some(value) = store.get(field).filter(|value| !value.is_null())
+        {
+            assets.insert(field.into(), value.clone());
+        }
+    }
+    db.put_in(keys::GAME_SHOP_ASSETS, &key, &assets).is_ok() || had_assets
 }
 
 /// After a library sync merged: owned Epic games the Epic Games Store

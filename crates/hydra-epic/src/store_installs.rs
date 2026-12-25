@@ -12,7 +12,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use serde_json::{Map, Value};
+use hydra_core::library_actions;
+use hydra_db::{Db, keys};
+use serde_json::{Map, Value, json};
 
 use crate::cancel::Cancel;
 use crate::protocol::is_record;
@@ -26,6 +28,39 @@ pub struct StoreInstall {
     pub namespace: Option<String>,
     pub item_id: Option<String>,
     pub install_location: String,
+    pub display_name: Option<String>,
+}
+
+impl StoreInstall {
+    /// The catalogue key shared by launcher detection and library imports.
+    fn object_id(&self) -> Option<String> {
+        let id = format!(
+            "{}:{}",
+            self.namespace.as_deref()?,
+            self.item_id.as_deref()?
+        );
+        crate::library::is_epic_object_id(&id).then_some(id)
+    }
+
+    fn installed(&self) -> bool {
+        let path = Path::new(&self.install_location);
+        path.is_absolute() && path.is_dir()
+    }
+}
+
+/// Locate the game's current install before handing off to the Epic Games Launcher.
+pub fn launch_uri(installations: &[StoreInstall], object_id: &str) -> Option<String> {
+    let install = installations
+        .iter()
+        .find(|install| install.object_id().as_deref() == Some(object_id) && install.installed())?;
+    let namespace = install.namespace.as_deref()?;
+    let item_id = install.item_id.as_deref()?;
+    [namespace, item_id, &install.artifact_id].into_iter()
+        .all(crate::installation::is_safe_artifact)
+        .then(|| format!(
+            "com.epicgames.launcher://apps/{namespace}%3A{item_id}%3A{}?action=launch&silent=true",
+            install.artifact_id,
+        ))
 }
 
 fn text(value: &Value, key: &str) -> Option<String> {
@@ -46,6 +81,7 @@ pub fn parse_item(input: &Value) -> Option<StoreInstall> {
         install_location: text(input, "InstallLocation")?,
         namespace: text(input, "CatalogNamespace"),
         item_id: text(input, "CatalogItemId"),
+        display_name: text(input, "DisplayName"),
     })
 }
 
@@ -112,6 +148,7 @@ pub fn parse_launcher_installations(content: &str) -> (Vec<StoreInstall>, HashSe
             install_location: dir.unwrap_or_default().to_string(),
             namespace: text(&value, "namespace"),
             item_id: text(&value, "itemId"),
+            display_name: text(&value, "displayName"),
         });
     }
     (installations, removed)
@@ -133,6 +170,7 @@ pub fn parse_launcher_installed(content: &str) -> Vec<StoreInstall> {
                         install_location: text(entry, "InstallLocation")?,
                         namespace: text(entry, "NamespaceId"),
                         item_id: text(entry, "ItemId"),
+                        display_name: text(entry, "DisplayName"),
                     })
                 })
                 .collect()
@@ -240,6 +278,91 @@ pub fn list(
     found
 }
 
+/// Inventory the official launcher's installs for display, independently of
+/// the authenticated import that enables Hydra's Epic launch and management.
+pub fn reconcile_library(db: &Db, installations: &[StoreInstall]) -> (bool, Vec<String>) {
+    let installed: HashMap<_, _> = installations
+        .iter()
+        .filter_map(|install| {
+            if !install.installed() {
+                return None;
+            }
+            let id = install.object_id()?;
+            Some((keys::game("epic", &id), (id, install)))
+        })
+        .collect();
+    library_actions::with_write_lock(|| {
+        let Ok(records) = db.entries::<Map<String, Value>>(keys::GAMES) else {
+            return (false, Vec::new());
+        };
+        let records: HashMap<_, _> = records.into_iter().collect();
+        let mut changed = false;
+        for (key, game) in &records {
+            if game.get("epicStoreInstalled") == Some(&Value::Bool(true))
+                && !installed.contains_key(key)
+            {
+                let mut game = game.clone();
+                game.remove("epicStoreInstalled");
+                changed |= db.put_in(keys::GAMES, key, &game).is_ok();
+            }
+        }
+        let mut visible = Vec::new();
+        for (key, (id, install)) in installed {
+            let previous = records.get(&key);
+            if previous.is_some_and(|row| row.get("isDeleted") == Some(&Value::Bool(true))) {
+                continue;
+            }
+            if previous.is_none()
+                && records.values().any(|game| {
+                    game.get("isDeleted") != Some(&Value::Bool(true))
+                        && game
+                            .get("executablePath")
+                            .and_then(Value::as_str)
+                            .is_some_and(|exe| {
+                                hydra_core::steam_apps::is_inside(
+                                    Path::new(exe),
+                                    Path::new(&install.install_location),
+                                )
+                            })
+                })
+            {
+                continue;
+            }
+            let title = install
+                .display_name
+                .as_deref()
+                .or_else(|| {
+                    Path::new(&install.install_location)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                })
+                .unwrap_or(&install.artifact_id);
+            let mut game = previous.cloned().unwrap_or_else(|| {
+                json!({
+                    "shop": "epic",
+                    "objectId": id,
+                    "title": title,
+                    "remoteId": null,
+                    "isDeleted": false,
+                    "epicLocalDiscovery": true,
+                    "playTimeInMilliseconds": 0,
+                    "addedToLibraryAt": library_actions::now_iso(),
+                })
+                .as_object()
+                .unwrap()
+                .clone()
+            });
+            game.insert("epicStoreInstalled".into(), Value::Bool(true));
+            game.insert("epicStoreTitle".into(), json!(title));
+            if previous != Some(&game) {
+                changed |= db.put_in(keys::GAMES, &key, &game).is_ok();
+            }
+            visible.push(id);
+        }
+        (changed, visible)
+    })
+}
+
 /// Adopt owned, not yet installed games. `import` does the work
 /// (DownloadService.import_store_installation).
 pub fn import_all(
@@ -281,4 +404,59 @@ pub fn import_all(
         }
     }
     imported
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hydra_core::library::{Collection, game_source, load_library};
+
+    #[test]
+    fn local_store_install_is_visible_without_an_epic_account() {
+        let root = std::env::temp_dir().join(format!("hydra-epic-{}", uuid::Uuid::new_v4()));
+        let install_dir = root.join("Installed Game");
+        std::fs::create_dir_all(&install_dir).unwrap();
+        let db = Db::open(root.join("db")).unwrap();
+        let install = parse_item(&json!({
+            "AppName": "artifact",
+            "DisplayName": "Installed Game",
+            "CatalogNamespace": "namespace",
+            "CatalogItemId": "item",
+            "InstallLocation": install_dir,
+        }))
+        .unwrap();
+
+        assert_eq!(
+            launch_uri(std::slice::from_ref(&install), "namespace:item").as_deref(),
+            Some(
+                "com.epicgames.launcher://apps/namespace%3Aitem%3Aartifact?action=launch&silent=true"
+            ),
+        );
+        assert!(launch_uri(std::slice::from_ref(&install), "namespace:other").is_none());
+        let mut unsafe_install = install.clone();
+        unsafe_install.artifact_id = "artifact?injected=true".to_string();
+        assert!(launch_uri(&[unsafe_install], "namespace:item").is_none());
+
+        assert!(reconcile_library(&db, &[install.clone(), install.clone()]).0);
+        assert!(!reconcile_library(&db, &[install]).0);
+        let rows = load_library(&db, Collection::Visible, None).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title(), "Installed Game");
+        assert_eq!(game_source(&rows[0]), "epic");
+        assert!(rows[0].is_installed());
+        assert_eq!(rows[0].is_playable(), cfg!(windows));
+        assert!(
+            hydra_core::library_sync::upload_candidates(&db.entries(keys::GAMES).unwrap())
+                .is_empty()
+        );
+
+        assert!(reconcile_library(&db, &[]).0);
+        assert!(
+            load_library(&db, Collection::Visible, None)
+                .unwrap()
+                .is_empty()
+        );
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
